@@ -10,6 +10,7 @@ import jp.ac.ut.csis.pflow.routing4.logic.Dijkstra;
 import jp.ac.ut.csis.pflow.routing4.logic.linkcost.LinkCost;
 import jp.ac.ut.csis.pflow.routing4.logic.transport.ITransport;
 import jp.ac.ut.csis.pflow.routing4.logic.transport.Transport;
+import jp.ac.ut.csis.pflow.routing4.logic.transport.DrmTransport;
 import jp.ac.ut.csis.pflow.routing4.res.Link;
 import jp.ac.ut.csis.pflow.routing4.res.Network;
 import jp.ac.ut.csis.pflow.routing4.res.Node;
@@ -620,6 +621,7 @@ public class TripGenerator_WebAPI_refactor {
 			JsonNode routeData = mixedResultsHolder[0].path("features");
 			boolean previousHasStation = false;
 			int previousTransportation = -1;
+			int stationRunTransportation = -1;
 
 			for (JsonNode feature : routeData) {
 				JsonNode coordinates = feature.path("geometry").path("coordinates");
@@ -631,18 +633,12 @@ public class TripGenerator_WebAPI_refactor {
 					(previousTransportation != -1 && previousTransportation != currentTransportation)) {
 
 					if (firstStationNode != null && lastStationNode != null && !firstStationNode.equals(lastStationNode)){
-						LinkCost linkCost = new LinkCost(Transport.RAILWAY);
-						Dijkstra routing = new Dijkstra(linkCost);
-						Route route = routing.getRoute(railway,	firstStationNode.getLon(), firstStationNode.getLat(), lastStationNode.getLon(), lastStationNode.getLat());
-
-						if (route != null && route.numNodes() > 0){
-							List<Node> rail_nodes = route.listNodes();
-							nodes.addAll(rail_nodes);
-							for (int j = 0; j < rail_nodes.size(); j++) nodeModes.add(ETransport.TRAIN);
-						}
+						appendStationRun(nodes, nodeModes, firstStationNode, lastStationNode,
+						                 stationRunTransportation);
 					}
 					firstStationNode = null;
 					lastStationNode = null;
+					stationRunTransportation = -1;
 				}
 
 				if (!currentHasStation && coordinates.isArray()) {
@@ -662,6 +658,7 @@ public class TripGenerator_WebAPI_refactor {
 						firstStationNode = node;
 					}
 					lastStationNode = node;
+					stationRunTransportation = currentTransportation;
 				}
 
 				previousHasStation = currentHasStation;
@@ -670,17 +667,40 @@ public class TripGenerator_WebAPI_refactor {
 
 			// process final station segment
 			if (firstStationNode != null && lastStationNode != null && !firstStationNode.equals(lastStationNode)) {
-				LinkCost linkCost = new LinkCost(Transport.RAILWAY);
-				Dijkstra routing = new Dijkstra(linkCost);
-				Route route = routing.getRoute(railway, firstStationNode.getLon(), firstStationNode.getLat(), lastStationNode.getLon(), lastStationNode.getLat());
-				if (route != null && route.numNodes() > 0) {
-					List<Node> rail_nodes = route.listNodes();
-					nodes.addAll(rail_nodes);
-					for (int j = 0; j < rail_nodes.size(); j++) nodeModes.add(ETransport.TRAIN);
-				}
+				appendStationRun(nodes, nodeModes, firstStationNode, lastStationNode,
+				                 stationRunTransportation);
 			}
-			// nodes may be empty for bus-only routes without railway network coverage
 			return nodes;
+		}
+
+		/**
+		 * Resolve one stop-to-stop run and append its geometry.
+		 *
+		 * Rail (transportation == 2) is routed over the railway network as before.
+		 * Bus (transportation == 3) runs on roads, so it is routed over the DRM road
+		 * network and labelled ETransport.BUS. If no road route is found the two stops
+		 * are still emitted, so a leg is never silently dropped -- an approximate line
+		 * beats a teleport.
+		 */
+		private void appendStationRun(List<Node> nodes, List<ETransport> nodeModes,
+		                              Node from, Node to, int transportation) {
+			boolean isBus = transportation == 3;
+			Network network = isBus ? drm : railway;
+			ETransport mode = isBus ? ETransport.BUS : ETransport.TRAIN;
+
+			LinkCost linkCost = new LinkCost(isBus ? DrmTransport.VEHICLE : Transport.RAILWAY);
+			Dijkstra routing = new Dijkstra(linkCost);
+			Route route = routing.getRoute(network, from.getLon(), from.getLat(),
+			                               to.getLon(), to.getLat());
+
+			if (route != null && route.numNodes() > 0) {
+				List<Node> run = route.listNodes();
+				nodes.addAll(run);
+				for (int j = 0; j < run.size(); j++) nodeModes.add(mode);
+				return;
+			}
+			nodes.add(from); nodeModes.add(mode);
+			nodes.add(to);   nodeModes.add(mode);
 		}
 
 		private int determineInitialTransportMode(JsonNode[] mixedResultsHolder) {
@@ -845,7 +865,14 @@ public class TripGenerator_WebAPI_refactor {
 
 							if (nextMode == ETransport.WALK || nextMode == ETransport.BICYCLE || nextMode == ETransport.CAR) {
 								travelTime = calculateTravelTime(route, multiplier);
-								endTime += travelTime;
+								// The traveller departs early enough to arrive when the
+								// activity starts, so the leg occupies
+								// [activityStart - travelTime, activityStart]. Stamping it
+								// [activityStart, activityStart + travelTime] put the whole
+								// trajectory one travelTime behind the Trip written below.
+								long depTime = next.getStartTime() - travelTime;
+								startTime = depTime;
+								endTime   = next.getStartTime();
 
 								List<Node> nodes = route.listNodes();
 								Map<Node, Date> timeMap = TrajectoryUtils.putTimeStamp(nodes, new Date(startTime * 1000), new Date(endTime * 1000));
@@ -855,7 +882,6 @@ public class TripGenerator_WebAPI_refactor {
 								assignLinksToSubpoints(subpoints, links);
 								points.addAll(subpoints);
 
-								long depTime = next.getStartTime() - travelTime;
 								Trip trip = new Trip(nextMode, purpose, depTime, oll, dll);
 								trip.setTripId(currentTripId);
 								trip.setSubtripId(0);

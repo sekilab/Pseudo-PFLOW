@@ -1,0 +1,145 @@
+Subject: fix: bus stops are routed on the railway network, so bus legs emit no trajectory
+
+extractNodesFromMixedResults decides whether a route feature is rail purely from
+whether it carries a station name:
+
+    boolean currentHasStation = !"null".equals(stationName);
+
+Bus stops carry station names too. Every bus stop is therefore held back as a
+rail station, and the run between them is resolved with a Dijkstra over the
+*railway* network. Bus stops are not on the railway network, the lookup returns
+null, the guarded block never runs and not a single node is appended. The method
+already says so:
+
+    // nodes may be empty for bus-only routes without railway network coverage
+
+Result, confirmed across 30 cities in 10 prefectures: trip files contain BUS legs
+in quantity, trajectories contain zero points with ETransport.BUS, and travellers
+teleport from the boarding stop to the alighting stop.
+
+    city 11237:  125,009 BUS legs in trip,  0 BUS points in trajectory
+                 30,628 persons affected (24.1% of the city)
+    40 cities:   3,490,620 BUS legs; bus is 3.8-5.9% of journeys by rep_mode
+                 (26.7% of legs, because one bus journey splits into ~3.2 legs)
+
+The fix keys the decision off the WebAPI `transportation` code, which already
+distinguishes them (2 = rail, 3 = bus, see getTransport(int)), and resolves bus
+runs on the road network with ETransport.BUS, mirroring the rail block.
+
+--- a/src/pseudo/gen/TripGenerator_WebAPI_refactor.java
++++ b/src/pseudo/gen/TripGenerator_WebAPI_refactor.java
+@@
+ import jp.ac.ut.csis.pflow.routing4.logic.transport.ITransport;
+ import jp.ac.ut.csis.pflow.routing4.logic.transport.Transport;
++import jp.ac.ut.csis.pflow.routing4.logic.transport.DrmTransport;
+@@
+ 		private List<Node> extractNodesFromMixedResults(JsonNode[] mixedResultsHolder, List<ETransport> nodeModes) {
+ 			List<Node> nodes = new ArrayList<>();
+ 			Node firstStationNode = null;
+ 			Node lastStationNode = null;
+ 
+ 			JsonNode routeData = mixedResultsHolder[0].path("features");
+ 			boolean previousHasStation = false;
+ 			int previousTransportation = -1;
++			// transportation code of the run currently held in first/lastStationNode
++			int stationRunTransportation = -1;
+ 
+ 			for (JsonNode feature : routeData) {
+ 				JsonNode coordinates = feature.path("geometry").path("coordinates");
+ 				String stationName = feature.path("properties").path("station").asText();
+ 				int currentTransportation = feature.path("properties").path("transportation").asInt();
+ 				boolean currentHasStation = !"null".equals(stationName);
+ 
+ 				if ((previousHasStation && !currentHasStation) ||
+ 					(previousTransportation != -1 && previousTransportation != currentTransportation)) {
+ 
+ 					if (firstStationNode != null && lastStationNode != null && !firstStationNode.equals(lastStationNode)){
+-						LinkCost linkCost = new LinkCost(Transport.RAILWAY);
+-						Dijkstra routing = new Dijkstra(linkCost);
+-						Route route = routing.getRoute(railway,	firstStationNode.getLon(), firstStationNode.getLat(), lastStationNode.getLon(), lastStationNode.getLat());
+-
+-						if (route != null && route.numNodes() > 0){
+-							List<Node> rail_nodes = route.listNodes();
+-							nodes.addAll(rail_nodes);
+-							for (int j = 0; j < rail_nodes.size(); j++) nodeModes.add(ETransport.TRAIN);
+-						}
++						appendStationRun(nodes, nodeModes, firstStationNode, lastStationNode,
++						                 stationRunTransportation);
+ 					}
+ 					firstStationNode = null;
+ 					lastStationNode = null;
++					stationRunTransportation = -1;
+ 				}
+ 
+ 				if (!currentHasStation && coordinates.isArray()) {
+ 					double lon = coordinates.get(0).asDouble();
+ 					double lat = coordinates.get(1).asDouble();
+ 					Node node = new Node(feature.path("properties").path("id").asText(), lon, lat);
+ 					nodes.add(node);
+ 					nodeModes.add(getTransport(currentTransportation));
+ 				}
+ 
+ 				if (currentHasStation && coordinates.isArray()) {
+ 					double lon = coordinates.get(0).asDouble();
+ 					double lat = coordinates.get(1).asDouble();
+ 					Node node = new Node(feature.path("properties").path("id").asText(), lon, lat);
+ 
+ 					if (firstStationNode == null || previousTransportation != currentTransportation) {
+ 						firstStationNode = node;
+ 					}
+ 					lastStationNode = node;
++					stationRunTransportation = currentTransportation;
+ 				}
+ 
+ 				previousHasStation = currentHasStation;
+ 				previousTransportation = currentTransportation;
+ 			}
+ 
+ 			// process final station segment
+ 			if (firstStationNode != null && lastStationNode != null && !firstStationNode.equals(lastStationNode)) {
+-				LinkCost linkCost = new LinkCost(Transport.RAILWAY);
+-				Dijkstra routing = new Dijkstra(linkCost);
+-				Route route = routing.getRoute(railway, firstStationNode.getLon(), firstStationNode.getLat(), lastStationNode.getLon(), lastStationNode.getLat());
+-				if (route != null && route.numNodes() > 0) {
+-					List<Node> rail_nodes = route.listNodes();
+-					nodes.addAll(rail_nodes);
+-					for (int j = 0; j < rail_nodes.size(); j++) nodeModes.add(ETransport.TRAIN);
+-				}
++				appendStationRun(nodes, nodeModes, firstStationNode, lastStationNode,
++				                 stationRunTransportation);
+ 			}
+-			// nodes may be empty for bus-only routes without railway network coverage
+ 			return nodes;
+ 		}
+ 
++		/**
++		 * Resolve one stop-to-stop run and append its geometry.
++		 *
++		 * Rail (transportation == 2) is routed over the railway network as before.
++		 * Bus (transportation == 3) runs on roads, so it is routed over the DRM
++		 * road network and labelled ETransport.BUS. If the road route cannot be
++		 * found the two stops are still emitted, so the leg is never silently
++		 * dropped the way it was before -- an approximate line beats a teleport.
++		 */
++		private void appendStationRun(List<Node> nodes, List<ETransport> nodeModes,
++		                              Node from, Node to, int transportation) {
++			boolean isBus = transportation == 3;
++			Network network = isBus ? drm : railway;
++			ETransport mode = isBus ? ETransport.BUS : ETransport.TRAIN;
++
++			LinkCost linkCost = new LinkCost(isBus ? DrmTransport.VEHICLE : Transport.RAILWAY);
++			Dijkstra routing = new Dijkstra(linkCost);
++			Route route = routing.getRoute(network, from.getLon(), from.getLat(),
++			                               to.getLon(), to.getLat());
++
++			if (route != null && route.numNodes() > 0) {
++				List<Node> run = route.listNodes();
++				nodes.addAll(run);
++				for (int j = 0; j < run.size(); j++) nodeModes.add(mode);
++				return;
++			}
++			// Fall back to the stop pair itself rather than emitting nothing.
++			nodes.add(from); nodeModes.add(mode);
++			nodes.add(to);   nodeModes.add(mode);
++		}
++

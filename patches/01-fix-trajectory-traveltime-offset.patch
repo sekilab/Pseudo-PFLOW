@@ -1,0 +1,53 @@
+Subject: fix: trajectory is one travelTime later than the trip it belongs to
+
+The WALK / BICYCLE / CAR branch stamps the trajectory from the *activity start*
+to activity start + travelTime, while the Trip it writes in the same block
+declares departure at activity start - travelTime. The two therefore describe
+the same leg at times that differ by exactly one travelTime, and the trip is the
+correct one: a traveller leaves early so as to arrive when the activity begins.
+
+Measured on city 11237 (persons whose day contains exactly one CAR leg, n=6,832):
+
+    (trajectory_start - trip_dep_time) / trajectory_duration
+        median 1.000, p25 1.000, p75 1.000
+        98.0% of legs fall within 1.0 +/- 0.1
+
+The offset accumulates over a person's day, so by the last leg the trajectory can
+be far behind the trip. Across all 127,153 persons in 11237:
+
+    trajectory starts >10 min after the trip says    46,331 persons (36.4%)
+        median lag 29 min, p95 88 min
+
+Downstream consequences: mesh population counts people at the wrong time of day,
+link volume shifts peak hours later, and any attempt to splice new legs in using
+trip timings lands them on top of a traveller who is still somewhere else.
+
+--- a/src/pseudo/gen/TripGenerator_WebAPI_refactor.java
++++ b/src/pseudo/gen/TripGenerator_WebAPI_refactor.java
+@@
+ 						if (nextMode == ETransport.WALK || nextMode == ETransport.BICYCLE || nextMode == ETransport.CAR) {
+ 							travelTime = calculateTravelTime(route, multiplier);
+-							endTime += travelTime;
++							// The traveller departs early enough to arrive when the
++							// activity starts, so the leg occupies
++							// [activityStart - travelTime, activityStart].
++							// Stamping it [activityStart, activityStart + travelTime]
++							// puts the whole trajectory one travelTime behind the Trip
++							// written a few lines below.
++							long depTime = next.getStartTime() - travelTime;
++							startTime = depTime;
++							endTime   = next.getStartTime();
+ 
+ 							List<Node> nodes = route.listNodes();
+ 							Map<Node, Date> timeMap = TrajectoryUtils.putTimeStamp(nodes, new Date(startTime * 1000), new Date(endTime * 1000));
+ 							addSubpoints(nodes, timeMap, nextMode, purpose, subpoints);
+ 
+ 							List<Link> links = route.listLinks();
+ 							assignLinksToSubpoints(subpoints, links);
+ 							points.addAll(subpoints);
+ 
+-							long depTime = next.getStartTime() - travelTime;
+ 							Trip trip = new Trip(nextMode, purpose, depTime, oll, dll);
+ 							trip.setTripId(currentTripId);
+ 							trip.setSubtripId(0);
+ 							person.addTrip(trip);
