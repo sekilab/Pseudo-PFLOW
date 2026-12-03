@@ -9,7 +9,22 @@ import pseudo.res.ETransport;
 
 public class LinkVolumeCalculator {
 
-	private static final long TIME_INTERVAL_SECONDS = 3600 *1000;
+	private static final long TIME_INTERVAL_MS = 3600L * 1000L;   // 1-hour bins
+	private static final long DAY_MS = 24L * 3600L * 1000L;
+	private static final long JST_OFFSET_MS = 9L * 3600L * 1000L; // UTC+9, no DST
+
+	/** Hour-of-day (0..23) in JST from a unix epoch millisecond timestamp.
+	 *  Trajectory timestamps are absolute epoch ms, so the offset must be taken
+	 *  modulo 24h after shifting to JST. Dividing the raw timestamp yields hours
+	 *  since 1970, which never matches the 0..23 keys write() looks up, so every
+	 *  link came out as 24 zeros.
+	 *
+	 *  For trajectories whose column layout differs (business traffic, taxi),
+	 *  use LinkVolumeCalculatorGeneric, which takes the column indices as
+	 *  arguments and applies the same conversion. */
+	private static long hourOfDayJST(long unixMs) {
+		return ((unixMs + JST_OFFSET_MS) % DAY_MS + DAY_MS) % DAY_MS / TIME_INTERVAL_MS;
+	}
 
 	private static void calcurate(String filename, Map<String, Map<Long,Integer>> data) {
 		System.out.println(filename);
@@ -17,7 +32,7 @@ public class LinkVolumeCalculator {
             String line;
             while ((line = br.readLine()) != null) {	
             	String[] items = line.split(",", -1);
-            	long time = Long.valueOf(items[1]) / TIME_INTERVAL_SECONDS;
+            	long time = hourOfDayJST(Long.valueOf(items[1]));
             	ETransport transport = ETransport.getType(Integer.valueOf(items[5]));
             	String link = String.valueOf(items[8]);
             	if (link.equals("") !=true && transport != ETransport.TRAIN) {
@@ -33,7 +48,7 @@ public class LinkVolumeCalculator {
 	}
 
 	public static void write(String filename, Map<String, Map<Long,Integer>> data) {
-		long numSteps = (3600*24*1000)/ TIME_INTERVAL_SECONDS;
+		long numSteps = DAY_MS / TIME_INTERVAL_MS;
 		try(BufferedWriter bw = new BufferedWriter(new FileWriter(filename));){
 			for (Map.Entry<String, Map<Long,Integer>> e : data.entrySet()) {
 				Map<Long,Integer> vols = e.getValue();
