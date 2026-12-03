@@ -62,3 +62,8 @@ output/
 *.xlsx
 *.pdf
 CLAUDE.md
+
+# Working documents: specs, vendor materials, audits, paper drafts.
+# The 15 docs already tracked under docs/ stay tracked; this only stops new
+# ones (notably docs/ref/, ~36 MB of .docx/.pptx) from entering the repo.
+docs/
